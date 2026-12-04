@@ -65,7 +65,7 @@ quasi config get session_harness
 | harness | 写手 | 材料会话 |
 |---|---|---|
 | codex | `codex --no-daemon -C "$PWD" -s workspace-write -a on-request "$(cat P)"` | 同左 |
-| agy | `agy --mode auto -i "$(cat P)"` | `agy --model gemini-4-argon-high --mode auto -i "$(cat P)"` |
+| agy | `agy --mode auto -i "$(cat P)"` | `agy --model gemini-4-neon-high --mode auto -i "$(cat P)"` |
 | claude | `claude --permission-mode auto "$(cat P)"` | 同左 |
 | pi | `pi "$(cat P)"` | 同左 |
 
@@ -74,7 +74,7 @@ quasi config get session_harness
 | harness | 命令 |
 |---|---|
 | codex | `codex --no-daemon --dangerously-bypass-approvals-and-sandbox -C "$PWD" "$(cat P)"` |
-| agy | `agy --model gemini-4-argon-high --dangerously-skip-permissions -i "$(cat P)"` |
+| agy | `agy --model gemini-4-neon-high --dangerously-skip-permissions -i "$(cat P)"` |
 | claude | `claude --dangerously-skip-permissions "$(cat P)"` |
 | pi | `pi "$(cat P)"` |
 
@@ -153,7 +153,7 @@ env -u REX_SESSION -u REX_BLOCK QUASI_REX_SESSION="$RS" QUASI_REX_BLOCK="$RB" no
 | harness | 命令 |
 |---|---|
 | codex | `codex --no-daemon exec --skip-git-repo-check -C "$PWD" -s workspace-write "$(cat P)" > L 2>&1 &` |
-| agy | `agy --model gemini-4-argon-high --mode auto -p "$(cat P)" > L 2>&1 &` |
+| agy | `agy --model gemini-4-neon-high --mode auto -p "$(cat P)" > L 2>&1 &` |
 | claude | `claude --permission-mode acceptEdits -p "$(cat P)" > L 2>&1 &` |
 | pi | `pi -p "$(cat P)" > L 2>&1 &` |
 
@@ -162,7 +162,7 @@ env -u REX_SESSION -u REX_BLOCK QUASI_REX_SESSION="$RS" QUASI_REX_BLOCK="$RB" no
 | harness | 命令 |
 |---|---|
 | codex | `codex --no-daemon exec --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox -C "$PWD" "$(cat P)" > L 2>&1 &` |
-| agy | `agy --model gemini-4-argon-high --dangerously-skip-permissions -p "$(cat P)" > L 2>&1 &` |
+| agy | `agy --model gemini-4-neon-high --dangerously-skip-permissions -p "$(cat P)" > L 2>&1 &` |
 | claude | `claude --dangerously-skip-permissions -p "$(cat P)" > L 2>&1 &` |
 | pi | pi 没有权限参数，同上 |
 
