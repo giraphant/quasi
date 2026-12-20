@@ -1,5 +1,7 @@
 # quasi
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 > 仿佛读过、仿佛想过、仿佛写过。
 
 一个学术阅读文库工具：用自然语言把论文、书、讲座、网页、档案原件收进本地文库，自动检索书目、取得全文、抽取正文、写出中文阅读笔记；也能把论文和书翻成双页对照的译本、为一位作者写学术画像，并围绕一个研究专题持续找材料、读材料、整理认识。
@@ -38,3 +40,7 @@ vault/        阅读页：papers/ books/ talks/ webpages/ archives/ authors/ top
 ## 维护
 
 维护说明见 [AGENTS.md](AGENTS.md)；这次重构的来龙去脉和逐轮实测记录见 [docs/REDESIGN.md](docs/REDESIGN.md)；OCR 和翻译管线的实测经验见 [docs/PDF_PIPELINE.md](docs/PDF_PIPELINE.md)；版本历史见 [docs/CHANGELOG.md](docs/CHANGELOG.md)。
+
+## 许可
+
+[MITNC-1.0](LICENSE)（基于 [the-shop/mitnc](https://github.com/the-shop/mitnc)）——源码可用（source-available）许可，采用 MIT 风格条款并排除 Anthropic, PBC。
