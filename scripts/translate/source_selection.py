@@ -194,7 +194,7 @@ def read_bound_recognition(source: Path, recognition_path: Path) -> list[list[di
         for index, page in enumerate(doc):
             # A rotated page is retained unchanged, so no line coordinates
             # need to be derived from its layout text.
-            if not layout_evidence.has_page_image(page) or page.rotation:
+            if not layout_evidence.needs_layout_ocr(page) or page.rotation:
                 continue
             blocks = [block for block in ocr_mineru.normalize_blocks(pages[index], layout=True)
                       if block["type"] in ocr_mineru.TEXT]
@@ -240,7 +240,7 @@ def detect_lines(source: Path, pages: list[list[dict]], work_dir: Path) -> list[
         if len(doc) != len(pages):
             raise SelectionAlignmentError("recognition and PDF page counts differ")
         for index, page in enumerate(doc):
-            if not layout_evidence.has_page_image(page):
+            if not layout_evidence.needs_layout_ocr(page):
                 request["pages"].append(None)
                 continue
             blocks = [block for block in ocr_mineru.normalize_blocks(pages[index], layout=True)
@@ -272,7 +272,7 @@ def detect_lines(source: Path, pages: list[list[dict]], work_dir: Path) -> list[
 def prepare_selection(source: Path, recognition_path: Path, work_dir: Path) -> Path | None:
     """Prepare an aligned source before provider work; native PDFs need none."""
     with fitz.open(source) as doc:
-        if not any(layout_evidence.has_page_image(page) for page in doc):
+        if not any(layout_evidence.needs_layout_ocr(page) for page in doc):
             return None
     pages = read_bound_recognition(source, recognition_path)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -345,7 +345,7 @@ def apply_selection_source(candidate: Path, selection_source: Path) -> None:
                 if page_no in page_stats:
                     page_stats[page_no]["applied"] = False
             for index, source_page in enumerate(source):
-                if not layout_evidence.has_page_image(source_page) or index + 1 in skip_numbers:
+                if not layout_evidence.needs_layout_ocr(source_page) or index + 1 in skip_numbers:
                     continue
                 page = dual[2 * index]
                 reason = _graft_problem(dual, source, index)
@@ -607,7 +607,7 @@ def build_selection_source(source: Path, output: Path, pages: list[list[dict]],
             for xref in _referenced_streams(page):
                 references.setdefault(xref, set()).add(page_no)
         for page_no, page in enumerate(doc):
-            if not layout_evidence.has_page_image(page):
+            if not layout_evidence.needs_layout_ocr(page):
                 page_stats.append({"page": page_no + 1, "kind": "native", "blocks": 0,
                                    "aligned": 0, "fallback": 0, "non_text_blocks": 0})
                 continue

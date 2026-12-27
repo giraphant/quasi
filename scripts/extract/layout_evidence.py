@@ -12,12 +12,49 @@ import pymupdf
 KEY = "QuasiLayout"
 SCHEMA = "quasi.ocr.layout/0.2"
 PROFILE = "mineru25-pro-2605-layout/1"
+_FULL_PAGE_IMAGE_COVERAGE = 0.70
+_SKEW_SPAN_MIN_CHARS = 4
+_SKEW_SIN_LOW = 1e-4
+_SKEW_SIN_HIGH = 0.1
 
 
-def has_page_image(page) -> bool:
-    # ABBYY scans can name their text font TimesNewRomanPSMT. Font names do
-    # not tell us whether the visible page is an image.
-    return bool(page.get_images())
+def has_visible_text(page) -> bool:
+    return any(
+        span["type"] in (0, 1) and span["opacity"] > 0 and span["chars"]
+        for span in page.get_texttrace()
+    )
+
+
+def needs_layout_ocr(page) -> bool:
+    # Classify by image and text-layer geometry rather than font names: ABBYY
+    # scans can name their invisible text font TimesNewRomanPSMT, while
+    # born-digital pages with local figures carry crisp axis-aligned prose.
+    if not page.get_images():
+        return False
+    visible_chars = 0
+    invisible_chars = 0
+    for span in page.get_texttrace():
+        count = len(span["chars"])
+        if not count:
+            continue
+        if span["type"] in (0, 1) and span["opacity"] > 0:
+            visible_chars += count
+            if count >= _SKEW_SPAN_MIN_CHARS:
+                dx, dy = abs(span["dir"][0]), abs(span["dir"][1])
+                if ((dx > 0.99 and _SKEW_SIN_LOW < dy < _SKEW_SIN_HIGH)
+                        or (dy > 0.99 and _SKEW_SIN_LOW < dx < _SKEW_SIN_HIGH)):
+                    return True
+        elif span["type"] == 3:
+            invisible_chars += count
+    if visible_chars == 0 or invisible_chars > visible_chars:
+        return True
+    page_area = page.rect.width * page.rect.height
+    if page_area > 0:
+        for info in page.get_image_info():
+            clipped = pymupdf.Rect(info["bbox"]) & page.rect
+            if not clipped.is_empty and (clipped.width * clipped.height) / page_area >= _FULL_PAGE_IMAGE_COVERAGE:
+                return True
+    return False
 
 
 def file_sha256(path: Path) -> str:
@@ -44,7 +81,7 @@ def stamp(document, *, source_sha256: str, grouped_pages: int, paragraphs: int,
         "profile": PROFILE,
         "source_sha256": source_sha256,
         "pages": len(document),
-        "image_pages": sum(has_page_image(page) for page in document),
+        "image_pages": sum(needs_layout_ocr(page) for page in document),
         "grouped_pages": grouped_pages,
         "paragraphs": paragraphs,
         "text_sha256": text_sha256(document),
@@ -57,7 +94,7 @@ def stamp(document, *, source_sha256: str, grouped_pages: int, paragraphs: int,
 def inspect(path: Path, *, source_sha256: str | None = None, review: dict | None = None) -> dict:
     """Read exact PDF evidence; a recovery filename alone never proves layout."""
     with pymupdf.open(path) as document:
-        image_pages = sum(has_page_image(page) for page in document)
+        image_pages = sum(needs_layout_ocr(page) for page in document)
         kind, raw = document.xref_get_key(document.pdf_catalog(), KEY)
         try:
             evidence = json.loads(raw) if kind == "string" else None

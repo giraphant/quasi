@@ -408,7 +408,7 @@ def write_output(source: Path, output: Path, pages: list[list[dict]], *, layout:
             raise ValueError("incomplete MinerU page results")
         plans, sizes, placement_errors = [], [], []
         for i, rows in enumerate(pages):
-            if layout and not layout_evidence.has_page_image(src[i]):
+            if layout and not layout_evidence.needs_layout_ocr(src[i]):
                 plans.append([])
                 continue
             if i + 1 in reviewed:
@@ -469,10 +469,26 @@ def write_output(source: Path, output: Path, pages: list[list[dict]], *, layout:
         if layout:
             dominant = statistics.median(sizes) if sizes else 0.0
             for i, plan in enumerate(plans):
-                if not layout_evidence.has_page_image(src[i]):
+                if not layout_evidence.needs_layout_ocr(src[i]):
                     continue
                 page = out[i]
-                strip_text(page)
+                if layout_evidence.has_visible_text(src[i]):
+                    pixmap = src[i].get_pixmap(dpi=RENDER_DPI, alpha=False, annots=False)
+                    empty = out.get_new_xref()
+                    out.update_object(empty, "<<>>")
+                    out.update_stream(empty, b"")
+                    page.set_contents(empty)
+                    image_rect = fitz.Rect(pixmap.irect) * fitz.Matrix(72 / RENDER_DPI, 72 / RENDER_DPI)
+                    # PyMuPDF insert_image drops non-zero CropBox offsets when page.rotation != 0.
+                    rotation = page.rotation
+                    if rotation:
+                        page.set_rotation(0)
+                    page.insert_image(image_rect * src[i].derotation_matrix, pixmap=pixmap,
+                                      keep_proportion=False, rotate=rotation)
+                    if rotation:
+                        page.set_rotation(rotation)
+                else:
+                    strip_text(page)
                 placed = 0
                 for block, rect, text, size, name, fontfile, rotate in plan:
                     if block["type"] == "text" and dominant and abs(size - dominant) <= dominant * SNAP:
@@ -485,7 +501,7 @@ def write_output(source: Path, output: Path, pages: list[list[dict]], *, layout:
                     placed += block["type"] not in FURNITURE
                 paragraphs += placed
                 grouped_pages += placed > 0
-            if any(layout_evidence.has_page_image(p) for p in src) and not paragraphs:
+            if any(layout_evidence.needs_layout_ocr(p) for p in src) and not paragraphs:
                 raise ValueError("layout placed no paragraphs; output not published")
         if layout_evidence.file_sha256(source) != source_sha:
             raise ValueError("source changed during OCR")
@@ -570,7 +586,7 @@ def read_review(path: Path, source_sha: str, document) -> dict:
             raise ValueError(f"page {page}: layout review needs a reason")
         if not isinstance(row.get("blocks"), list):
             raise ValueError(f"page {page}: layout review blocks must be a list")
-        if not layout_evidence.has_page_image(document[page - 1]):
+        if not layout_evidence.needs_layout_ocr(document[page - 1]):
             raise ValueError(f"page {page}: layout review cannot replace native text pages")
         seen.add(page)
     return review
@@ -578,7 +594,7 @@ def read_review(path: Path, source_sha: str, document) -> dict:
 
 def recognize(source: Path, *, layout: bool) -> list:
     with fitz.open(source) as doc, tempfile.TemporaryDirectory(prefix="quasi-mineru-") as directory:
-        indices = [i for i in range(len(doc)) if not layout or layout_evidence.has_page_image(doc[i])]
+        indices = [i for i in range(len(doc)) if not layout or layout_evidence.needs_layout_ocr(doc[i])]
         results = [[] for _ in doc]
         if not indices:
             return results
