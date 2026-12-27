@@ -21,6 +21,15 @@ from translate import coverage  # noqa: E402
 FULL = "行动的形状是什么样的 " * 12
 
 
+@pytest.mark.parametrize("text", ["不理行", "不理行", "不理行"])
+def test_han_count_includes_canonically_equivalent_cjk_ideographs(text):
+    assert coverage._han(text) == 3
+
+
+def test_han_count_still_excludes_latin_and_extension_a():
+    assert coverage._han("abc 㐀 一") == 1
+
+
 def test_a_single_dead_page_does_not_reject_the_book(tmp_path):
     # Exactly 10% near-zero body pages remains within the chosen allowance.
     pdf = coverage.build_dual(tmp_path / "one-dead.pdf", [FULL] * 9 + [""])

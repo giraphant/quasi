@@ -25,6 +25,7 @@ import re
 import statistics
 import sys
 import tempfile
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,7 +48,7 @@ def _latin(text: str) -> int:
 
 
 def _han(text: str) -> int:
-    return sum("一" <= c <= "鿿" for c in text)
+    return sum("一" <= c <= "鿿" for c in unicodedata.normalize("NFC", text))
 
 
 @dataclass(frozen=True)

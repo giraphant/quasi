@@ -563,3 +563,30 @@ def test_missing_roundtrip_font_retains_source_page_and_reports_it(tmp_path, mon
         assert before[0].get_pixmap(alpha=False).samples == after[0].get_pixmap(alpha=False).samples
         assert before[0].get_text() == after[0].get_text()
         assert before[1].get_text() == after[1].get_text()
+
+
+@pytest.mark.parametrize("separator", ["\n", "\r\n"])
+def test_review_line_breaks_stay_inside_assigned_physical_lines(tmp_path, separator):
+    source = tmp_path / "source.pdf"
+    output = tmp_path / "selection.pdf"
+    block, rows, expected_word = _scan_fixture(source)
+    block["content"] = block["content"].replace("follow the", "follow" + separator + "the")
+    selection.build_selection_source(source, output, [[block], []], [[rows], []])
+    with fitz.open(source) as before, fitz.open(output) as after:
+        assert " ".join(after[0].get_text().split()) == " ".join(block["content"].split())
+        lines = [line for block in after[0].get_text("dict")["blocks"]
+                 for line in block.get("lines", [])]
+        assert len(lines) == 2
+        assert abs(after[0].search_for("printed")[0].y0 - expected_word.y0) < 4
+        assert after[0].get_pixmap(alpha=False).samples == before[0].get_pixmap(alpha=False).samples
+
+
+def test_review_newline_does_not_merge_quote_with_next_physical_line():
+    with fitz.open() as doc:
+        page = doc.new_page(width=400, height=300)
+        selection._line_object(page, ["alors écrit\n«", "Le geste et la parole »"],
+                               [fitz.Rect(40, 60, 100, 72), fitz.Rect(40, 74, 150, 86)], "helv", None)
+        assert " ".join(page.get_text().split()) == "alors écrit « Le geste et la parole »"
+        lines = [line for block in page.get_text("dict")["blocks"]
+                 for line in block.get("lines", [])]
+        assert len(lines) == 2

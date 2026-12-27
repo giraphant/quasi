@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 import pymupdf
@@ -98,22 +99,20 @@ def build_cmap(gid_to_cp: dict[int, int]) -> bytes:
         block = entries[start : start + 100]
         chunks.append(b"%d beginbfchar\n" % len(block))
         for gid, codepoint in block:
-            # Astral codepoints would need a surrogate pair; none of our ranges reach there.
-            chunks.append(b"<%04X> <%04X>\n" % (gid, codepoint))
+            encoded = chr(codepoint).encode("utf-16-be").hex().upper().encode("ascii")
+            chunks.append(b"<%04X> <%s>\n" % (gid, encoded))
         chunks.append(b"endbfchar\n")
     chunks.append(_CMAP_TAIL)
     return b"".join(chunks)
 
 
 def _existing_entries(doc: pymupdf.Document, tounicode_xref: int) -> list[tuple[int, int]]:
-    try:
-        raw = doc.xref_stream(tounicode_xref).decode("latin-1")
-    except Exception:
-        return []
-    return [
-        (int(gid, 16), int(cp, 16))
-        for gid, cp in re.findall(r"<([0-9a-fA-F]{4})>\s*<([0-9a-fA-F]{4})>", raw)
-    ]
+    native = pymupdf.mupdf
+    pdf = native.pdf_document_from_fz_document(doc.this)
+    reference = native.pdf_new_indirect(pdf, tounicode_xref, 0)
+    cmap = native.pdf_load_embedded_cmap(pdf, reference)
+    return [(gid, codepoint) for gid in range(0x10000)
+            if (codepoint := native.pdf_lookup_cmap(cmap, gid)) >= 0]
 
 
 def disagreements(existing: list[tuple[int, int]], gid_to_cp: dict[int, int]) -> int:
@@ -149,33 +148,48 @@ def repair_pdf(pdf_path: Path, *, font_dir: Path = FONT_DIR) -> dict[str, int]:
     repaired: dict[str, int] = {}
     try:
         # Group first: a shared stream must satisfy every font that points at it.
-        streams: dict[int, dict[str, Path]] = {}
+        streams: dict[int, dict[str, Path | None]] = {}
+        references: dict[int, list[int]] = {}
         for xref in range(1, doc.xref_length()):
             if doc.xref_get_key(xref, "Subtype")[1] != "/Type0":
                 continue
             kind, value = doc.xref_get_key(xref, "ToUnicode")
             if kind != "xref":
                 continue
-            base_font = doc.xref_get_key(xref, "BaseFont")[1]
-            font_file = find_font_file(base_font, font_dir)
-            if font_file is not None:
-                streams.setdefault(int(value.split()[0]), {})[base_font.lstrip("/")] = font_file
+            tounicode_xref = int(value.split()[0])
+            base_font = doc.xref_get_key(xref, "BaseFont")[1].lstrip("/")
+            streams.setdefault(tounicode_xref, {})[base_font] = find_font_file(base_font, font_dir)
+            references.setdefault(tounicode_xref, []).append(xref)
 
         for tounicode_xref, fonts in streams.items():
-            gid_to_cp = agreed_map(sorted(set(fonts.values())))
             existing = _existing_entries(doc, tounicode_xref)
-            if disagreements(existing, gid_to_cp):
-                # Subset renumbered its glyphs (ocrmypdf does this): leave it alone.
-                print(
-                    f"tounicode: skipping {', '.join(fonts)} — rebuild contradicts existing entries",
-                    file=sys.stderr,
-                )
-                continue
-            if len(gid_to_cp) <= len(existing):
-                continue
-            doc.update_stream(tounicode_xref, build_cmap(gid_to_cp))
-            for name in fonts:
-                repaired[name] = len(gid_to_cp)
+            font_files = sorted({path for path in fonts.values() if path is not None})
+            if font_files:
+                gid_to_cp = agreed_map(font_files)
+                if disagreements(existing, gid_to_cp):
+                    print(
+                        f"tounicode: skipping {', '.join(fonts)} — rebuild contradicts existing entries",
+                        file=sys.stderr,
+                    )
+                elif len(gid_to_cp) > len(existing):
+                    doc.update_stream(tounicode_xref, build_cmap(gid_to_cp))
+                    existing = list(gid_to_cp.items())
+                    for name in fonts:
+                        repaired[name] = len(gid_to_cp)
+            aliases = {}
+            for gid, codepoint in existing:
+                if 0xF900 <= codepoint <= 0xFAFF:
+                    canonical = ord(unicodedata.normalize("NFC", chr(codepoint)))
+                    if canonical != codepoint:
+                        aliases[gid] = canonical
+            if aliases:
+                replacement = doc.get_new_xref()
+                doc.update_object(replacement, f"<< /UseCMap {tounicode_xref} 0 R >>")
+                doc.update_stream(replacement, build_cmap(aliases))
+                for font_xref in references[tounicode_xref]:
+                    doc.xref_set_key(font_xref, "ToUnicode", f"{replacement} 0 R")
+                for name in fonts:
+                    repaired[name] = repaired.get(name, 0) + len(aliases)
         if repaired:
             doc.saveIncr()
     finally:

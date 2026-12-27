@@ -531,6 +531,7 @@ def _line_object(page: fitz.Page, texts: list[str], boxes: list[fitz.Rect],
         raise SelectionAlignmentError(f"unreasonable line font size: {size:.2f}pt")
     pieces = []
     for text, box in zip(texts, boxes):
+        text = " ".join(text.split())
         width = font.text_length(text, fontsize=size)
         if width <= 0:
             raise SelectionAlignmentError("could not measure line text")
