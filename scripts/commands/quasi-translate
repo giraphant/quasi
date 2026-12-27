@@ -2,13 +2,14 @@
 # quasi-translate — Translate a local PDF to a bilingual PDF.
 #
 # Usage:
-#   quasi-translate SLUG [--backend immersive|pdf2zh]
+#   quasi-translate SLUG [--backend immersive|pdf2zh|cli]
 #       [--source-file PDF] [--target-language TAG]
 #       [--toc-json JSON] [--toc-page-side original|translated]
 #
 # Backend defaults to $QUASI_TRANSLATE_BACKEND, else `immersive`.
 #   immersive — Immersive Translate Zotero API (paid, needs immersive_auth_key)
 #   pdf2zh    — local pdf2zh-next + your own OpenAI-compatible endpoint
+#   cli       — two-pass local BabelDOC table translated by an interactive CLI session
 
 set -e
 
@@ -24,7 +25,7 @@ PYTHON="$DATA_DIR/.venv/bin/python"
 # Strict graph-facing surface.  Backend ownership remains in configured
 # QUASI_TRANSLATE_BACKEND; translate.py rejects a caller --backend override.
 case "${1:-}" in
-  observe|run)
+  observe|run|export|verify)
     exec "$PYTHON" "$PLUGIN_ROOT/scripts/translate/translate.py" "$@"
     ;;
 esac
@@ -44,8 +45,8 @@ while [ $# -gt 0 ]; do
 done
 
 case "$BACKEND" in
-  immersive|pdf2zh) ;;
-  *) echo "quasi-translate: unknown backend '$BACKEND' (immersive|pdf2zh)" >&2; exit 2 ;;
+  immersive|pdf2zh|cli) ;;
+  *) echo "quasi-translate: unknown backend '$BACKEND' (immersive|pdf2zh|cli)" >&2; exit 2 ;;
 esac
 
 # The legacy prose surface is only a renderer.  It deliberately publishes

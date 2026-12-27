@@ -38,7 +38,7 @@ scripts/quasi config unset translate_model
 | `cookiecloud_server`、`cookiecloud_uuid`、`cookiecloud_password` | CookieCloud 服务器地址、扩展里设的 user KEY 和端到端密码，用来取浏览器 cookie 走 EZProxy 下载 |
 | `cookiecloud_ezproxy_domain`、`cookiecloud_ezproxy_base_url` | 学校 EZProxy 登录后的 cookie 域名（如 `.idm.oclc.org`）和 EZProxy 地址 |
 | `anna_donator_key` | Anna's Archive 捐助者 key，用快速下载接口 |
-| `translate_backend` | 翻译后端：`immersive` 或 `pdf2zh` |
+| `translate_backend` | 翻译后端：`immersive`、`pdf2zh` 或 `cli` |
 | `immersive_auth_key` | Immersive Translate Zotero 接口的 key（`immersive` 后端） |
 | `translate_base_url`、`translate_api_key`、`translate_model` | OpenAI 兼容端点的地址、key 和模型（`pdf2zh` 后端；只填根地址会自动补 `/v1`） |
 | `kagi_session_token` | Kagi 的 Session Link 或 token，用于网络检索和豆瓣中文版查找 |

@@ -51,7 +51,7 @@ The whole repository is the installable skill: clone or link it as `quasi` into 
 | `quasi transcribe` | `observe\|prepare-media\|run\|classify\|silent` |
 | `quasi webpage` | `inspect\|capture\|extract` one exact public webpage (capture needs macOS 11+) |
 | `quasi archive` | `inspect` a source; `collect --request-file` publishes originals, manifest and page; `read` |
-| `quasi translate` | `observe\|run` configured `immersive\|pdf2zh` translation |
+| `quasi translate` | `observe\|run\|export\|verify` configured `immersive\|pdf2zh\|cli` translation |
 | `quasi helpers` | `vault resolve`; `citation ...`; `proofread ...`; `localise ...`; `talk compress-media` |
 | `quasi doctor` | venv sync and dependency check by profile |
 | `quasi config` | `show [--json]\|get NAME\|set NAME [VALUE]\|unset NAME`: the user's keys in the macOS Keychain; secret values only via stdin or prompt. For the user and GUI front ends (Marple); agents may use `get` for non-secret keys only (environment, Keychain, then default) |

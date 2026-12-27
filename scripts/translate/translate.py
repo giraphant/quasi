@@ -30,6 +30,7 @@ warnings.filterwarnings(
     message=r"urllib3 v2 only supports OpenSSL 1\.1\.1\+.*",
 )
 
+from translate import cli_translate  # noqa: E402
 from translate import coverage  # noqa: E402
 from translate import immersive_translate as immersive  # noqa: E402
 from translate import pdf2zh_translate as pdf2zh  # noqa: E402
@@ -45,7 +46,7 @@ from translate.translate_commit import (  # noqa: E402
 )
 
 
-BACKENDS = {"immersive", "pdf2zh"}
+BACKENDS = {"immersive", "pdf2zh", "cli"}
 
 
 def provider_target_language(target_language: str) -> str:
@@ -90,6 +91,14 @@ def backend_config_fingerprint(backend: str, target_language: str) -> str:
                 "target_language": provider_language,
             }
         )
+    if backend == "cli":
+        return fingerprint(
+            {
+                "backend": backend,
+                "engine": pdf2zh.BABELDOC_SPEC,
+                "target_language": provider_language,
+            }
+        )
     raise TranslateContractError("translation.invalid_backend", f"unknown backend: {backend}")
 
 
@@ -118,10 +127,17 @@ def missing_configuration(backend: str) -> list[str]:
             except immersive.TranslationError:
                 missing.append("translate_base_url")
         return sorted(set(missing))
+    if backend == "cli":
+        return []
     return ["translate_backend"]
 
 
-def backend_runner(backend: str):
+def backend_runner(
+    backend: str,
+    *,
+    project_root: Path | None = None,
+    slug: str | None = None,
+):
     if backend == "immersive":
 
         def run(
@@ -158,6 +174,31 @@ def backend_runner(backend: str):
             )
 
         return run
+    if backend == "cli":
+
+        def run(
+            source: Path,
+            candidate: Path,
+            target_language: str,
+            generation_dir: Path,
+            on_state,
+        ) -> dict[str, Any]:
+            if project_root is None or slug is None:
+                raise TranslateContractError(
+                    "translation.internal_error",
+                    "cli backend requires project_root and slug",
+                )
+            return cli_translate.translate_to_candidate(
+                project_root=project_root,
+                slug=slug,
+                source_pdf=source,
+                candidate_pdf=candidate,
+                target_language=target_language,
+                work_dir=generation_dir / "cli",
+                on_state=on_state,
+            )
+
+        return run
     raise TranslateContractError("translation.invalid_backend", f"unknown backend: {backend}")
 
 
@@ -190,6 +231,19 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--attempt", type=int, choices=(1, 2), required=True)
     run_parser.add_argument("--expected-source-sha256", required=True)
 
+    export_parser = subparsers.add_parser("export")
+    export_parser.add_argument("slug")
+    export_parser.add_argument("--source-file", type=Path, required=True)
+    export_parser.add_argument("--target-language", required=True)
+    export_parser.add_argument("--json", action="store_true")
+
+    verify_parser = subparsers.add_parser("verify")
+    verify_parser.add_argument("slug")
+    verify_parser.add_argument("--target-language", required=True)
+    verify_parser.add_argument("--source-file", type=Path)
+    verify_parser.add_argument("--batch", type=int)
+    verify_parser.add_argument("--json", action="store_true")
+
     legacy = subparsers.add_parser("legacy")
     legacy.add_argument("slug")
     legacy.add_argument("--source-file", type=Path)
@@ -215,6 +269,22 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
             "strict observe/run take backend only from plugin configuration",
         )
     target_language = validate_language(args.target_language)
+    if args.command == "export":
+        return cli_translate.export_table(
+            project_root=Path.cwd(),
+            slug=args.slug,
+            source_file=args.source_file,
+            target_language=target_language,
+        )
+    if args.command == "verify":
+        report, _ = cli_translate.verify_table(
+            project_root=Path.cwd(),
+            slug=args.slug,
+            target_language=target_language,
+            source_file=args.source_file,
+            batch=args.batch,
+        )
+        return report
     backend = args.backend
     config_fingerprint = backend_config_fingerprint(backend, target_language)
     common = {
@@ -240,7 +310,7 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
         **common,
         expected_source_sha256=args.expected_source_sha256,
         attempt=args.attempt,
-        backend_runner=backend_runner(backend),
+        backend_runner=backend_runner(backend, project_root=Path.cwd(), slug=args.slug),
         add_toc=immersive.add_toc_to_split_pdf,
         repair_tounicode=tounicode.repair_pdf,
         check_coverage=coverage.check,
@@ -282,7 +352,7 @@ def execute_legacy(args: argparse.Namespace) -> dict[str, Any]:
         attempt=1,
         config_fingerprint=config_fingerprint,
         configuration_missing=missing,
-        backend_runner=backend_runner(backend),
+        backend_runner=backend_runner(backend, project_root=Path.cwd(), slug=args.slug),
         add_toc=immersive.add_toc_to_split_pdf,
         repair_tounicode=tounicode.repair_pdf,
         check_coverage=coverage.check,

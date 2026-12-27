@@ -44,6 +44,7 @@ LANG_RE = re.compile(r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{2,8}){0,3}$")
 SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 GENERATION_RE = re.compile(r"^[a-f0-9]{32}$")
 MODES = {"initial", "recovery", "final"}
+VALID_BACKENDS = {"immersive", "pdf2zh", "cli"}
 COVERAGE_SIGNALS = {
     "pending",
     "not_applicable",
@@ -959,7 +960,7 @@ def observe(
     target_language = validate_language(target_language)
     if mode not in MODES:
         raise TranslateContractError("translation.invalid_mode", "invalid reconcile mode")
-    if backend not in {"immersive", "pdf2zh"}:
+    if backend not in VALID_BACKENDS:
         raise TranslateContractError("translation.invalid_backend", "invalid configured backend")
     if toc_page_side not in {"original", "translated"}:
         raise TranslateContractError(
@@ -1250,7 +1251,7 @@ def run_transaction(
     root = project_root.expanduser().resolve()
     slug = validate_slug(slug)
     target_language = validate_language(target_language)
-    if backend not in {"immersive", "pdf2zh"}:
+    if backend not in VALID_BACKENDS:
         raise TranslateContractError("translation.invalid_backend", "invalid configured backend")
     if toc_page_side not in {"original", "translated"}:
         raise TranslateContractError(
@@ -1423,7 +1424,7 @@ def run_transaction(
             # The canonical output lock proves that no earlier transaction can
             # still publish.  A local backend orphan can only write its private
             # fence, so preserving that fence and starting afresh is safe.
-            if backend == "pdf2zh":
+            if backend in {"pdf2zh", "cli"}:
                 continue
             return run_receipt(
                 "blocked",
@@ -1754,7 +1755,7 @@ def contract_failure_receipt(
         operation=operation,
         status="failed",
         slug=slug,
-        backend=backend if backend in {"immersive", "pdf2zh"} else "immersive",
+        backend=backend if backend in VALID_BACKENDS else "immersive",
         target_language=language,
         paths=paths,
         input_path=None,

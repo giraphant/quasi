@@ -4,7 +4,7 @@
 
 把文库里一篇论文或一本书的 PDF 翻成双页对照的译本（原文页和译文页交替，带书签）。目标语言用户没说就是中文（`zh`）。下文的 `quasi` 指 `scripts/quasi` 的绝对路径，`S` 是这件材料在文库里的 slug，`L` 是目标语言。
 
-这里没有写手：翻译由配置好的后端完成，你负责观察、准备和验收。
+`immersive` 和 `pdf2zh` 后端直接调配置好的服务完成翻译，没有写手；`cli` 后端则先用本地 BabelDOC 导出分批段落表，再按 `connectors/rex.md` 开一个交互式译者 pane 串行翻完，最后回填重排。
 
 ## 流程
 
@@ -38,14 +38,35 @@
 
    排版失败时，识别结果已经存在 `S-L-recognition.json` 里，再跑同一条命令会直接重排，不用重新识别。个别页的错误，可以对照原 PDF 那一页，把修正写进 `processing/translations/S-L-layout-review.json`：`{"source_sha256":"识别结果里的来源 SHA","pages":[{"page":页码,"reason":"依据","blocks":[…修正后的整页块列表…]}]}`，再加 `--review-json` 重排。只改看得清的字，看不清的不要猜。不要删掉整页正文来让检查通过。
 
-5. **开跑。** 先告诉用户页数和后端，再开始。用观察结果里的源文件和它的 SHA-256：
+5. **开跑。** 先看观察结果里的 `backend`，告诉用户页数和后端，再开始。
+
+   **如果后端是 `cli`（交互式译者 pane）：**
+
+   1. 先导出源绑定的分批段落表（已有匹配同源文件的表时会自动复用，不覆盖已翻好的批次）：
+
+      ```sh
+      quasi translate export S --source-file 源文件 --target-language L --json
+      ```
+
+   2. 读返回的 `table_dir` 和 `batch_count`。按 `connectors/rex.md` 用 `writer_harness` 对应的写手命令开一个交互式 pane（消息和完成状态按任务会话处理，不要用无头模式），把 `collect/translation/translating.md` 的绝对路径、`table_dir`、负责的批次范围以及单批校验命令 `quasi translate verify S --target-language L --batch N --json` 写进它的消息里。
+      - 论文（不超过 12 批）交给一个译者 pane 串行翻完即可。
+      - 长书超过 12 批时，串行分波派工，每波 10–12 批：上一波收工后新开一个 pane 接下一波，共用同一份 `glossary.json`，避免单会话上下文过长。
+   3. 译者写完状态后，运行整表校验确认全部批次通过且匹配源文件：
+
+      ```sh
+      quasi translate verify S --source-file 源文件 --target-language L --json
+      ```
+
+      有缺批或报错就把对应批次交回译者修完，全部通过再进入下一步回填重排。
+
+   **回填重排（`cli`）或直接翻译（`immersive` / `pdf2zh`）：** 用观察结果里的源文件和它的 SHA-256 运行事务：
 
    ```sh
    quasi translate run S --source-file 源文件 --target-language L --attempt 1 \
      --expected-source-sha256 SHA256 --json
    ```
 
-   整本书要跑一小时以上也正常，按 `connectors/rex.md` 开一个 pane 跑，等它结束。日志一时没有更新，不代表失败；结果不明时先用 `--mode final` 观察，不要再开第二个。
+   `immersive` / `pdf2zh` 翻整本书要跑一小时以上也正常，按 `connectors/rex.md` 开一个 pane 跑，等它结束；`cli` 后端这一步只在本地查表重排，通常几十秒到几分钟完成。日志一时没有更新，不代表失败；结果不明时先用 `--mode final` 观察，不要再开第二个。
 
    如果返回 `translation.selection_prepare_failed`，先读具体原因。这一步在翻译后端启动前检查原文划选所需的识别与位置。个别段落无法对齐时会保留原段落排版并报告，不必因此重跑整本；来源不匹配、模型不可用或文字丢失则需要先处理。较早的 `S-L-reocr.pdf` 可能没有保存对应的 `S-L-recognition.json`。如果原因明确是识别文件缺失或不能证明与重建版匹配，用下面的另一组固定路径从原文件重新识别，保留原重建版和原识别文件，再用新的源文件和它的 SHA-256 观察、运行：
 

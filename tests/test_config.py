@@ -96,9 +96,11 @@ def test_secret_value_on_the_command_line_is_refused(config, monkeypatch, capsys
 def test_plain_setting_may_be_given_inline_and_choices_are_checked(config, monkeypatch, capsys):
     assert run(config, monkeypatch, capsys, "set", "translate_backend", "pdf2zh")[0] == 0
     assert config.read("translate_backend") == "pdf2zh"
+    assert run(config, monkeypatch, capsys, "set", "translate_backend", "cli")[0] == 0
+    assert config.read("translate_backend") == "cli"
     code, _, err = run(config, monkeypatch, capsys, "set", "translate_backend", "deepl")
-    assert code == 2 and "immersive 或 pdf2zh" in err
-    assert config.read("translate_backend") == "pdf2zh"
+    assert code == 2 and "immersive 或 pdf2zh 或 cli" in err
+    assert config.read("translate_backend") == "cli"
 
 
 @pytest.mark.parametrize("value", ["", "   ", "中文", "a\nb"])
@@ -144,7 +146,7 @@ def test_show_json_hides_secret_values_and_reports_sources(config, monkeypatch, 
     assert rows["kagi_session_token"]["set"] is True and "value" not in rows["kagi_session_token"]
     assert rows["kagi_session_token"]["source"] == "keychain"
     assert rows["translate_backend"]["value"] == "immersive"
-    assert rows["translate_backend"]["choices"] == ["immersive", "pdf2zh"]
+    assert rows["translate_backend"]["choices"] == ["immersive", "pdf2zh", "cli"]
     assert rows["translate_model"] == {**rows["translate_model"], "source": "env", "value": "from-env"}
     assert rows["soniox_api_key"]["set"] is False and rows["soniox_api_key"]["source"] is None
 

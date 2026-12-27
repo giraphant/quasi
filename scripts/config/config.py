@@ -41,7 +41,7 @@ KEYS: Dict[str, Tuple[str, bool, str, Optional[str]]] = {
     "cookiecloud_ezproxy_domain": ("下载", False, "学校 EZProxy 登录后的 cookie 域名，如 .idm.oclc.org", None),
     "cookiecloud_ezproxy_base_url": ("下载", False, "学校 EZProxy 的地址", None),
     "anna_donator_key": ("下载", True, "Anna's Archive 捐助者 key，用快速下载接口", None),
-    "translate_backend": ("翻译", False, "翻译后端：immersive 或 pdf2zh", None),
+    "translate_backend": ("翻译", False, "翻译后端：immersive、pdf2zh 或 cli", None),
     "immersive_auth_key": ("翻译", True, "Immersive Translate Zotero 接口的 key（immersive 后端）", None),
     "translate_base_url": ("翻译", False, "OpenAI 兼容端点的地址（pdf2zh 后端；只填根地址会自动补 /v1）", None),
     "translate_api_key": ("翻译", True, "OpenAI 兼容端点的 key（pdf2zh 后端）", None),
@@ -52,7 +52,7 @@ KEYS: Dict[str, Tuple[str, bool, str, Optional[str]]] = {
     "session_harness": ("派工", False, "材料会话使用的 agent 框架", "codex"),
 }
 CHOICES: Dict[str, Tuple[str, ...]] = {
-    "translate_backend": ("immersive", "pdf2zh"),
+    "translate_backend": ("immersive", "pdf2zh", "cli"),
     "writer_harness": ("codex", "agy", "claude", "pi"),
     "session_harness": ("codex", "agy", "claude", "pi"),
 }
