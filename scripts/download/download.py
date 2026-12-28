@@ -62,12 +62,16 @@ from welib import (  # noqa: E402
     WeLibCaptchaRequired,
     WeLibQuotaExhausted,
     WeLibSessionExpired,
+    clear_welib_breaker,
     fetch_welib_detail_fast_paths,
     get_welib_base_url,
     get_welib_md5_summary,
+    is_welib_update_time_newer,
     load_welib_config,
+    read_welib_breaker,
     resolve_welib_fast_download_url,
     search_welib,
+    trip_welib_breaker,
     welib_error_hint,
 )
 from scripts.core import print_json, project_root, resolve_project_path  # noqa: E402
@@ -2169,13 +2173,40 @@ def download_from_aa(md5, output_dir="sources", filename=None, fmt="pdf",
 # WeLib — MD5 → file (member fast download via CookieCloud + LibGen fallback)
 # ============================================================
 
-def _make_welib_error(code: str, base_url: str | None = None) -> Exception:
-    hint = welib_error_hint(code, base_url) or code
+_WELIB_BREAKER_ERRORS = frozenset({"welib_captcha_required", "welib_cloudflare_challenge"})
+
+
+def _make_welib_error(
+    code: str,
+    base_url: str | None = None,
+    *,
+    update_time=None,
+    include_snapshot: bool = False,
+) -> Exception:
+    hint = welib_error_hint(
+        code,
+        base_url,
+        update_time=update_time,
+        include_snapshot=include_snapshot,
+    ) or code
     if code == "welib_quota_exhausted":
         return WeLibQuotaExhausted(hint, code=code)
-    if code in {"welib_captcha_required", "welib_cloudflare_challenge"}:
+    if code in _WELIB_BREAKER_ERRORS:
         return WeLibCaptchaRequired(hint, code=code)
     return WeLibSessionExpired(hint, code=code)
+
+
+def _format_welib_quota_text(summary: dict) -> str:
+    left = summary.get("downloads_left")
+    total = None
+    for key in ("downloads_per_day", "max_downloads"):
+        value = summary.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            total = value
+            break
+    if left is not None and total is not None:
+        return f"{left}/{total}"
+    return str(left)
 
 
 def download_from_welib(md5, output_dir="sources", filename=None, fmt="pdf",
@@ -2184,7 +2215,9 @@ def download_from_welib(md5, output_dir="sources", filename=None, fmt="pdf",
 
     Flow: WeLib member summary → WeLib Fast Download (0/0, then detail links) → LibGen.
     Never attempts to bypass Cloudflare or `/verify_captcha`; when WeLib hits a
-    gate, quota limit, or expired session, skips further WeLib hits, tries the
+    captcha gate, persists a cross-process breaker keyed by CookieCloud snapshot
+    `update_time` and only retries when a strictly newer snapshot is available.
+    When gated, quota-exhausted, or expired, skips further WeLib hits, tries the
     independent LibGen fallback, and raises the typed WeLib error only if LibGen
     also fails.
     """
@@ -2211,21 +2244,98 @@ def download_from_welib(md5, output_dir="sources", filename=None, fmt="pdf",
 
     print(f"  MD5: {md5}", file=sys.stderr)
 
-    config, cfg_error = load_welib_config(refresh=False, verbose=True)
-    base_url = config["base_url"] if config else (get_welib_base_url() or None)
+    base_url_hint = get_welib_base_url() or None
+    breaker = read_welib_breaker(base_url_hint) if base_url_hint else None
+    config, cfg_error = load_welib_config(refresh=bool(breaker), verbose=True)
+    base_url = config["base_url"] if config else base_url_hint
     welib_error: Exception | None = None
-    refreshed_once = False
+    refreshed_once = bool(breaker and config)
+
+    def _handle_captcha_gate(gate_code: str) -> bool:
+        nonlocal config, base_url, welib_error, refreshed_once
+        snapshot_ts = config.get("update_time") if config else None
+        trip_welib_breaker(gate_code, base_url, snapshot_ts)
+        refreshed = None
+        if not refreshed_once:
+            refreshed_once = True
+            refreshed, _refresh_err = load_welib_config(refresh=True, verbose=False)
+            if refreshed and is_welib_update_time_newer(
+                refreshed.get("update_time"), snapshot_ts
+            ):
+                clear_welib_breaker(
+                    refreshed["base_url"],
+                    reason=(
+                        f"update_time {snapshot_ts or 'unknown'} "
+                        f"-> {refreshed.get('update_time')}"
+                    ),
+                )
+                print(
+                    "  WeLib: newer CookieCloud snapshot detected, retrying...",
+                    file=sys.stderr,
+                )
+                config = refreshed
+                base_url = config["base_url"]
+                return True
+        shown_ts = refreshed.get("update_time") if refreshed else snapshot_ts
+        welib_error = _make_welib_error(
+            gate_code,
+            base_url,
+            update_time=shown_ts,
+            include_snapshot=True,
+        )
+        return False
 
     if not config:
         welib_error = _make_welib_error(cfg_error or "welib_cookies_missing", base_url)
         print(f"  WeLib unavailable ({cfg_error}); trying LibGen fallback...", file=sys.stderr)
     else:
+        if breaker is None:
+            breaker = read_welib_breaker(base_url)
+            if breaker is not None and not is_welib_update_time_newer(
+                config.get("update_time"), breaker.get("snapshot_update_time")
+            ):
+                refreshed, _refresh_err = load_welib_config(refresh=True, verbose=False)
+                refreshed_once = True
+                if refreshed:
+                    config = refreshed
+                    base_url = config["base_url"]
+        if breaker is not None:
+            if is_welib_update_time_newer(
+                config.get("update_time"), breaker.get("snapshot_update_time")
+            ):
+                clear_welib_breaker(
+                    base_url,
+                    reason=(
+                        f"update_time {breaker.get('snapshot_update_time') or 'unknown'} "
+                        f"-> {config.get('update_time')}"
+                    ),
+                )
+                breaker = None
+            else:
+                breaker_err = breaker.get("error") or "welib_captcha_required"
+                welib_error = _make_welib_error(
+                    breaker_err,
+                    base_url,
+                    update_time=config.get("update_time"),
+                    include_snapshot=True,
+                )
+                print(
+                    f"  WeLib breaker active ({breaker_err}); skipping WeLib and trying LibGen fallback...",
+                    file=sys.stderr,
+                )
+
+    if config and welib_error is None:
         print(f"  WeLib: {base_url}", file=sys.stderr)
         # --- Stage 1: Check member status & remaining quota ---
         summary, gate = get_welib_md5_summary(base_url, md5, config)
-        if (
-            gate in {"welib_captcha_required", "welib_session_expired"}
-            or (summary is not None and not summary.get("is_member"))
+        if gate in _WELIB_BREAKER_ERRORS:
+            if _handle_captcha_gate(gate):
+                summary, gate = get_welib_md5_summary(base_url, md5, config)
+                if gate in _WELIB_BREAKER_ERRORS:
+                    _handle_captcha_gate(gate)
+        elif (
+            (gate == "welib_session_expired" or (summary is not None and not summary.get("is_member")))
+            and not refreshed_once
         ):
             refreshed, _refresh_err = load_welib_config(refresh=True, verbose=False)
             refreshed_once = True
@@ -2234,8 +2344,12 @@ def download_from_welib(md5, output_dir="sources", filename=None, fmt="pdf",
                 config = refreshed
                 base_url = config["base_url"]
                 summary, gate = get_welib_md5_summary(base_url, md5, config)
+                if gate in _WELIB_BREAKER_ERRORS:
+                    _handle_captcha_gate(gate)
 
-        if gate:
+        if welib_error is not None:
+            print(f"  WeLib gated ({gate}); trying LibGen fallback...", file=sys.stderr)
+        elif gate:
             welib_error = _make_welib_error(gate, base_url)
             print(f"  WeLib gated ({gate}); trying LibGen fallback...", file=sys.stderr)
         elif summary is not None:
@@ -2246,8 +2360,9 @@ def download_from_welib(md5, output_dir="sources", filename=None, fmt="pdf",
                 welib_error = _make_welib_error("welib_session_expired", base_url)
                 print("  WeLib session is not an active member; trying LibGen fallback...", file=sys.stderr)
             else:
+                quota_text = _format_welib_quota_text(summary)
                 print(
-                    f"  WeLib quota: {left} fast downloads left (active={int(still_active)})",
+                    f"  WeLib quota: {quota_text} fast downloads left (active={int(still_active)})",
                     file=sys.stderr,
                 )
                 if left == 0 and not still_active:
@@ -2258,7 +2373,15 @@ def download_from_welib(md5, output_dir="sources", filename=None, fmt="pdf",
     def _try_fast_path(fast_path: str) -> str:
         nonlocal config, base_url, welib_error, refreshed_once
         dl_url, err = resolve_welib_fast_download_url(base_url, fast_path, md5, config)
-        if err in {"welib_captcha_required", "welib_session_expired"} and not refreshed_once:
+        if err in _WELIB_BREAKER_ERRORS:
+            if _handle_captcha_gate(err):
+                dl_url, err = resolve_welib_fast_download_url(base_url, fast_path, md5, config)
+                if err in _WELIB_BREAKER_ERRORS:
+                    _handle_captcha_gate(err)
+                    return "stop"
+            else:
+                return "stop"
+        elif err == "welib_session_expired" and not refreshed_once:
             refreshed, _refresh_err = load_welib_config(refresh=True, verbose=False)
             refreshed_once = True
             if refreshed:
@@ -2266,6 +2389,9 @@ def download_from_welib(md5, output_dir="sources", filename=None, fmt="pdf",
                 config = refreshed
                 base_url = config["base_url"]
                 dl_url, err = resolve_welib_fast_download_url(base_url, fast_path, md5, config)
+                if err in _WELIB_BREAKER_ERRORS:
+                    _handle_captcha_gate(err)
+                    return "stop"
         if err:
             welib_error = _make_welib_error(err, base_url)
             return "stop"
@@ -2301,7 +2427,12 @@ def download_from_welib(md5, output_dir="sources", filename=None, fmt="pdf",
             return None
         if outcome == "next" and welib_error is None:
             alt_paths, det_gate = fetch_welib_detail_fast_paths(base_url, md5, config)
-            if det_gate in {"welib_captcha_required", "welib_session_expired"} and not refreshed_once:
+            if det_gate in _WELIB_BREAKER_ERRORS:
+                if _handle_captcha_gate(det_gate):
+                    alt_paths, det_gate = fetch_welib_detail_fast_paths(base_url, md5, config)
+                    if det_gate in _WELIB_BREAKER_ERRORS:
+                        _handle_captcha_gate(det_gate)
+            elif det_gate == "welib_session_expired" and not refreshed_once:
                 refreshed, _refresh_err = load_welib_config(refresh=True, verbose=False)
                 refreshed_once = True
                 if refreshed:
@@ -2309,7 +2440,11 @@ def download_from_welib(md5, output_dir="sources", filename=None, fmt="pdf",
                     config = refreshed
                     base_url = config["base_url"]
                     alt_paths, det_gate = fetch_welib_detail_fast_paths(base_url, md5, config)
-            if det_gate:
+                    if det_gate in _WELIB_BREAKER_ERRORS:
+                        _handle_captcha_gate(det_gate)
+            if welib_error is not None:
+                pass
+            elif det_gate:
                 welib_error = _make_welib_error(det_gate, base_url)
             else:
                 for alt_path in alt_paths:

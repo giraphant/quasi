@@ -19,9 +19,13 @@ Public API:
 from __future__ import annotations
 
 import html
+import json
 import os
+from pathlib import Path
 import re
 import sys
+import tempfile
+import time
 import urllib.parse
 
 import requests
@@ -46,6 +50,13 @@ except ImportError:
 
 
 DEFAULT_WELIB_BASE_URL = "https://welib.gl"
+WELIB_SEARCH_MIN_INTERVAL = 5.0
+WELIB_DOWNLOAD_MIN_INTERVAL = 2.0
+_BREAKER_ERROR_CODES = frozenset({"welib_captcha_required", "welib_cloudflare_challenge"})
+_SCAN_HINT_RE = re.compile(
+    r"\b(google\s+books|digitized\s+by\s+google|internet\s+archive|hathitrust)\b",
+    re.IGNORECASE,
+)
 
 HEADERS_BROWSER = {
     "User-Agent": (
@@ -105,6 +116,201 @@ def _cookiecloud():
     return _cookiecloud_mod
 
 
+def _quasi_data_dir() -> Path:
+    """User-global plugin data dir (matches download.py and quasi-download shim)."""
+    return Path(
+        os.environ.get("CLAUDE_PLUGIN_DATA")
+        or os.path.expanduser("~/.cache/quasi")
+    )
+
+
+def _welib_throttle_state_path() -> Path:
+    return _quasi_data_dir() / "welib-throttle.state"
+
+
+def _welib_breaker_state_path() -> Path:
+    return _quasi_data_dir() / "welib-breaker.state"
+
+
+def _env_nonneg_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if value < 0 or value != value or value == float("inf"):
+        return default
+    return value
+
+
+def get_welib_throttle_interval(kind: str = "download") -> float:
+    """Return configured minimum spacing in seconds for a WeLib request kind."""
+    if kind == "search":
+        return _env_nonneg_float("QUASI_WELIB_SEARCH_INTERVAL", WELIB_SEARCH_MIN_INTERVAL)
+    return _env_nonneg_float("QUASI_WELIB_DOWNLOAD_INTERVAL", WELIB_DOWNLOAD_MIN_INTERVAL)
+
+
+def welib_throttle(
+    kind: str = "download",
+    *,
+    state_path=None,
+    interval: float | None = None,
+    now=None,
+    sleep=None,
+) -> float:
+    """Block until >= interval elapsed since the last WeLib request globally.
+
+    Uses the same exclusive flock pattern as download.py::_ezproxy_throttle().
+    Returns seconds waited. No-op when interval <= 0 or fcntl is unavailable.
+    """
+    gap = get_welib_throttle_interval(kind) if interval is None else interval
+    if gap <= 0:
+        return 0.0
+    try:
+        import fcntl
+    except ImportError:
+        return 0.0
+    now_fn = now or time.time
+    sleep_fn = sleep or time.sleep
+    sp = Path(state_path) if state_path else _welib_throttle_state_path()
+    sp.parent.mkdir(parents=True, exist_ok=True)
+
+    waited = 0.0
+    with open(sp, "a+") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            f.seek(0)
+            raw = f.read().strip()
+            try:
+                last = float(raw) if raw else 0.0
+            except ValueError:
+                last = 0.0
+            wait = gap - (now_fn() - last)
+            wait = min(gap, wait)
+            if wait > 0:
+                print(
+                    f"  WeLib: global rate gate ({kind}), waiting {wait:.1f}s",
+                    file=sys.stderr,
+                )
+                sleep_fn(wait)
+                waited = wait
+            f.seek(0)
+            f.truncate()
+            f.write(str(now_fn()))
+            f.flush()
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    return waited
+
+
+def _normalise_update_time(value) -> str | None:
+    cc = _cookiecloud()
+    fn = getattr(cc, "normalise_update_time", None)
+    if fn is not None:
+        return fn(value)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _format_snapshot_age(value, *, now: float | None = None) -> str:
+    cc = _cookiecloud()
+    fn = getattr(cc, "format_update_time_age", None)
+    if fn is not None:
+        return fn(value, now=now)
+    return "时间未知"
+
+
+def is_welib_update_time_newer(candidate, baseline) -> bool:
+    """Return True iff CookieCloud `candidate` snapshot is strictly newer."""
+    cc = _cookiecloud()
+    fn = getattr(cc, "is_update_time_newer", None)
+    if fn is not None:
+        return bool(fn(candidate, baseline))
+    return False
+
+
+def _normalise_breaker_base_url(base_url: str | None) -> str:
+    return normalise_welib_base_url(base_url or DEFAULT_WELIB_BASE_URL) or DEFAULT_WELIB_BASE_URL
+
+
+def read_welib_breaker(base_url: str | None = None, *, state_path=None) -> dict | None:
+    """Read active cross-process WeLib captcha breaker state, or None."""
+    sp = Path(state_path) if state_path else _welib_breaker_state_path()
+    try:
+        data = json.loads(sp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    error = data.get("error")
+    if error not in _BREAKER_ERROR_CODES:
+        return None
+    if base_url is not None:
+        target = _normalise_breaker_base_url(base_url)
+        recorded = _normalise_breaker_base_url(data.get("base_url"))
+        if recorded != target:
+            return None
+    return data
+
+
+def trip_welib_breaker(
+    error_code: str,
+    base_url: str | None,
+    snapshot_update_time,
+    *,
+    state_path=None,
+    now=None,
+) -> dict | None:
+    """Persist cross-process captcha breaker state (no cookies or credentials)."""
+    if error_code not in _BREAKER_ERROR_CODES:
+        return None
+    sp = Path(state_path) if state_path else _welib_breaker_state_path()
+    sp.parent.mkdir(parents=True, exist_ok=True)
+    now_fn = now or time.time
+    payload = {
+        "error": error_code,
+        "base_url": _normalise_breaker_base_url(base_url),
+        "triggered_at": float(now_fn()),
+        "snapshot_update_time": _normalise_update_time(snapshot_update_time),
+    }
+    fd, tmp_name = tempfile.mkstemp(prefix=".welib-breaker-", suffix=".tmp", dir=str(sp.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+            fh.flush()
+        os.replace(tmp_name, sp)
+    except OSError:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+    return payload
+
+
+def clear_welib_breaker(
+    base_url: str | None = None,
+    *,
+    state_path=None,
+    reason: str = "",
+) -> bool:
+    """Clear the persisted breaker file if present (and matching `base_url`)."""
+    sp = Path(state_path) if state_path else _welib_breaker_state_path()
+    if base_url is not None and read_welib_breaker(base_url, state_path=sp) is None:
+        return False
+    try:
+        sp.unlink()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+    if reason:
+        print(f"  WeLib: cleared captcha breaker ({reason})", file=sys.stderr)
+    return True
+
+
 def _parse_safe_http_url(value):
     try:
         parsed = urllib.parse.urlparse(str(value or ""))
@@ -147,9 +353,28 @@ def get_welib_base_url() -> str:
     return normalise_welib_base_url(raw)
 
 
-def welib_error_hint(error_code: str, base_url: str | None = None) -> str:
+def welib_error_hint(
+    error_code: str,
+    base_url: str | None = None,
+    *,
+    update_time=None,
+    include_snapshot: bool = False,
+    now: float | None = None,
+) -> str:
     origin = base_url or get_welib_base_url() or DEFAULT_WELIB_BASE_URL
     host = (urllib.parse.urlparse(origin).hostname or "welib.gl").lower()
+    if error_code in _BREAKER_ERROR_CODES and (include_snapshot or update_time is not None):
+        norm_ts = _normalise_update_time(update_time)
+        if norm_ts:
+            snapshot_note = f"当前 CookieCloud 快照更新于 {norm_ts}（{_format_snapshot_age(norm_ts, now=now)}）"
+        else:
+            snapshot_note = "当前 CookieCloud 快照更新时间未知"
+        label = "人机验证（/verify_captcha）" if error_code == "welib_captcha_required" else "Cloudflare 人机质询"
+        return (
+            f"WeLib 触发了{label}，{snapshot_note}，未检测到更新的同步。"
+            f"请在 Chrome 打开 {origin} 手动完成验证并点击 CookieCloud 手动同步后再试"
+            "（已启用跨进程熔断，未重复请求 WeLib）。"
+        )
     hints = {
         "welib_invalid_base_url": (
             "welib_base_url 配置无效，请运行 `quasi config set welib_base_url https://welib.gl`。"
@@ -200,7 +425,8 @@ def load_welib_config(
         cc.invalidate_cache()
 
     host = (urllib.parse.urlparse(base_url).hostname or "").lower()
-    cookie_cfg = cc.get_domain_cookies(host, verbose=verbose)
+    getter = getattr(cc, "get_domain_cookies_with_meta", None) or cc.get_domain_cookies
+    cookie_cfg = getter(host, verbose=verbose)
     if not cookie_cfg:
         return None, "welib_cookies_missing"
 
@@ -210,6 +436,7 @@ def load_welib_config(
         "domain": cookie_cfg.get("domain", host),
         "cookies": cookie_cfg.get("cookies", {}),
         "cookie_records": cookie_cfg.get("cookie_records", []),
+        "update_time": _normalise_update_time(cookie_cfg.get("update_time")),
     }, None
 
 
@@ -222,8 +449,11 @@ def welib_request(
     stream: bool = False,
     allow_redirects: bool = False,
     headers: dict | None = None,
+    throttle_kind: str = "download",
 ):
-    """Send one HTTP request, attaching WeLib cookies only for matching hosts."""
+    """Send one throttled HTTP request, attaching WeLib cookies only for matching hosts."""
+    if throttle_kind:
+        welib_throttle(kind=throttle_kind)
     req_headers = dict(headers or HEADERS_BROWSER)
     if cookie_config:
         cookie_hdr = _cookiecloud().build_cookie_header(cookie_config, url)
@@ -422,6 +652,7 @@ def parse_welib_search_html(html_text: str) -> tuple[list[dict], bool]:
             if author_link:
                 author = " ".join(author_link.get_text(" ", strip=True).split())
 
+        publisher = (img.get("data-publisher", "").strip() if img else "")
         meta_div = card.find(
             "div",
             class_=lambda cls: bool(cls) and (
@@ -435,21 +666,62 @@ def parse_welib_search_html(html_text: str) -> tuple[list[dict], bool]:
         )
         fmt, language, year, size = _parse_card_metadata_spans(spans)
 
-        results.append({
+        # Detect obvious scan/digitisation provenance only from publisher/meta
+        # fields (never from the book title itself).
+        scan_probe_parts = [publisher]
+        if meta_div is not None:
+            scan_probe_parts.append(meta_div.get_text(" ", strip=True))
+        for tag in card.find_all(["p", "div"], recursive=True):
+            if tag is meta_div or tag.find("h2") or tag.find_parent("h2"):
+                continue
+            classes = tag.get("class") or []
+            cls_text = " ".join(classes) if isinstance(classes, list) else str(classes)
+            if "truncate" in cls_text or "italic" in cls_text:
+                scan_probe_parts.append(tag.get_text(" ", strip=True))
+        scan_match = _SCAN_HINT_RE.search(" ".join(scan_probe_parts))
+
+        item = {
             "md5": md5,
             "title": title or md5,
             "author": author,
-            "publisher": "",
+            "publisher": publisher,
             "year": year,
             "language": language,
             "format": fmt,
             "size": size,
-        })
+        }
+        if scan_match:
+            item["scan_hint"] = " ".join(scan_match.group(1).split())
+        results.append(item)
 
     return results, _is_explicit_no_results(soup)
 
 
-def _error_result(error_code: str, base_url: str | None = None) -> dict:
+def _rank_welib_candidates(results: list[dict], *, prefer_epub: bool) -> list[dict]:
+    """Stable sort: clean candidates before scan hints; EPUB before PDF when requested."""
+    def _key(item: dict) -> tuple[int, int]:
+        is_scan = 1 if item.get("scan_hint") else 0
+        if not prefer_epub:
+            return (is_scan, 0)
+        fmt_val = str(item.get("format") or "").strip().lower()
+        if fmt_val == "epub":
+            fmt_rank = 0
+        elif fmt_val == "pdf":
+            fmt_rank = 1
+        else:
+            fmt_rank = 2
+        return (is_scan, fmt_rank)
+
+    return sorted(results, key=_key)
+
+
+def _error_result(
+    error_code: str,
+    base_url: str | None = None,
+    *,
+    update_time=None,
+    include_snapshot: bool = False,
+) -> dict:
     payload = {
         "success": False,
         "source": "welib",
@@ -457,7 +729,12 @@ def _error_result(error_code: str, base_url: str | None = None) -> dict:
         "results": [],
         "error": error_code,
     }
-    hint = welib_error_hint(error_code, base_url)
+    hint = welib_error_hint(
+        error_code,
+        base_url,
+        update_time=update_time,
+        include_snapshot=include_snapshot,
+    )
     if hint:
         payload["hint"] = hint
     return payload
@@ -467,20 +744,58 @@ def search_welib(query: str, fmt="pdf", lang: str | None = None, limit: int = 5)
     """Search WeLib by query/title/author using CookieCloud session cookies.
 
     Returns {success, source: "welib", count, results, error?, hint?}.
-    Retries once with refreshed CookieCloud cookies if the cached session hits
-    a gate; otherwise fails closed without attempting any challenge bypass.
+    On captcha/Cloudflare gates, persists a cross-process breaker keyed by the
+    CookieCloud snapshot `update_time` and only retries when a strictly newer
+    snapshot is available; otherwise fails fast without extra requests to WeLib.
     """
     if not _HAS_BS4:
         return _error_result("bs4_unavailable")
 
-    config, cfg_error = load_welib_config(refresh=False, verbose=True)
+    base_url_hint = get_welib_base_url()
+    if not base_url_hint:
+        return _error_result("welib_invalid_base_url")
+
+    breaker = read_welib_breaker(base_url_hint)
+    config, cfg_error = load_welib_config(refresh=bool(breaker), verbose=True)
     if not config:
-        return _error_result(cfg_error or "welib_cookies_missing")
+        return _error_result(cfg_error or "welib_cookies_missing", base_url_hint)
 
     base_url = config["base_url"]
+    refreshed_once = bool(breaker)
+    if breaker is None:
+        breaker = read_welib_breaker(base_url)
+        if breaker is not None and not is_welib_update_time_newer(
+            config.get("update_time"), breaker.get("snapshot_update_time")
+        ):
+            refreshed, _refresh_err = load_welib_config(refresh=True, verbose=False)
+            refreshed_once = True
+            if refreshed:
+                config = refreshed
+                base_url = config["base_url"]
+
+    if breaker is not None:
+        if is_welib_update_time_newer(
+            config.get("update_time"), breaker.get("snapshot_update_time")
+        ):
+            clear_welib_breaker(
+                base_url,
+                reason=(
+                    f"update_time {breaker.get('snapshot_update_time') or 'unknown'} "
+                    f"-> {config.get('update_time')}"
+                ),
+            )
+        else:
+            return _error_result(
+                breaker.get("error") or "welib_captcha_required",
+                base_url,
+                update_time=config.get("update_time"),
+                include_snapshot=True,
+            )
+
+    norm_formats = _normalise_search_formats(fmt)
     format_query = "".join(
         f"&ext={urllib.parse.quote_plus(file_format)}"
-        for file_format in _normalise_search_formats(fmt)
+        for file_format in norm_formats
     )
     url = f"{base_url}/search?index=&page=1{format_query}&q={urllib.parse.quote_plus(query)}"
     if lang:
@@ -496,17 +811,51 @@ def search_welib(query: str, fmt="pdf", lang: str | None = None, limit: int = 5)
                 cookie_config=config,
                 timeout=30,
                 allow_redirects=False,
+                throttle_kind="search",
             )
         except Exception as e:
             print(f"  WeLib search request failed: {e}", file=sys.stderr)
             return _error_result("source_unavailable", base_url)
 
         gate = classify_welib_response(response, base_url)
-        if gate in {"welib_captcha_required", "welib_session_expired"} and attempt == 0:
+        if gate in _BREAKER_ERROR_CODES:
+            snapshot_ts = config.get("update_time")
+            trip_welib_breaker(gate, base_url, snapshot_ts)
+            refreshed = None
+            if attempt == 0 and not refreshed_once:
+                refreshed_once = True
+                refreshed, _refresh_err = load_welib_config(refresh=True, verbose=False)
+                if refreshed and is_welib_update_time_newer(
+                    refreshed.get("update_time"), snapshot_ts
+                ):
+                    clear_welib_breaker(
+                        refreshed["base_url"],
+                        reason=(
+                            f"update_time {snapshot_ts or 'unknown'} "
+                            f"-> {refreshed.get('update_time')}"
+                        ),
+                    )
+                    print(
+                        "  WeLib: newer CookieCloud snapshot detected, retrying search...",
+                        file=sys.stderr,
+                    )
+                    config = refreshed
+                    base_url = config["base_url"]
+                    continue
+            shown_ts = refreshed.get("update_time") if refreshed else snapshot_ts
+            return _error_result(
+                gate,
+                base_url,
+                update_time=shown_ts,
+                include_snapshot=True,
+            )
+        if gate == "welib_session_expired" and attempt == 0 and not refreshed_once:
+            refreshed_once = True
             refreshed, refresh_err = load_welib_config(refresh=True, verbose=False)
             if refreshed:
                 print("  WeLib: refreshed cookies via CookieCloud, retrying search...", file=sys.stderr)
                 config = refreshed
+                base_url = config["base_url"]
                 continue
             return _error_result(refresh_err or gate, base_url)
         break
@@ -521,11 +870,13 @@ def search_welib(query: str, fmt="pdf", lang: str | None = None, limit: int = 5)
     if not results and not explicit_empty:
         return _error_result("welib_search_page_incomplete", base_url)
 
+    prefer_epub = len(norm_formats) > 1 and norm_formats[0] == "epub"
+    ranked = _rank_welib_candidates(results, prefer_epub=prefer_epub)
     return {
         "success": True,
         "source": "welib",
-        "count": len(results[:limit]),
-        "results": results[:limit],
+        "count": len(ranked[:limit]),
+        "results": ranked[:limit],
     }
 
 
