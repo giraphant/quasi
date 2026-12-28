@@ -72,8 +72,9 @@ The repository is not a Claude plugin: a `.claude-plugin/plugin.json` here makes
 
 | variable | consumer |
 |---|---|
-| `QUASI_ANNA_DONATOR_KEY` | `scripts/download/aa.py` |
-| `QUASI_COOKIECLOUD_SERVER`, `_UUID`, `_PASSWORD`, `_EZPROXY_DOMAIN`, `_EZPROXY_BASE_URL` | `scripts/download/cookiecloud.py` |
+| `QUASI_BOOK_SOURCE`, `QUASI_WELIB_BASE_URL` | `scripts/download/download.py`, `scripts/download/welib.py` (`book_source` defaults to `welib`, `welib_base_url` defaults to `https://welib.gl`) |
+| `QUASI_ANNA_DONATOR_KEY` | `scripts/download/aa.py` (used when `book_source=anna`) |
+| `QUASI_COOKIECLOUD_SERVER`, `_UUID`, `_PASSWORD`, `_EZPROXY_DOMAIN`, `_EZPROXY_BASE_URL` | `scripts/download/cookiecloud.py` (EZProxy paper download and WeLib book sessions) |
 | `QUASI_TRANSLATE_BACKEND` | `scripts/commands/quasi-translate`, `scripts/translate/translate.py` |
 | `QUASI_IMMERSIVE_AUTH_KEY` | `scripts/translate/immersive_translate.py` |
 | `QUASI_TRANSLATE_BASE_URL`, `_API_KEY`, `_MODEL` | `scripts/translate/pdf2zh_translate.py` |

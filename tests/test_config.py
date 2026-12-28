@@ -211,8 +211,34 @@ def test_show_reports_defaults_without_claiming_they_are_set(config, monkeypatch
             assert row["default"] == "codex" and row["group"] == "派工"
             assert row["choices"] == ["codex", "agy", "claude", "pi"]
             assert row["set"] is False and row["value"] is None and row["source"] is None
+        elif row["name"] == "book_source":
+            assert row["default"] == "welib" and row["group"] == "下载"
+            assert row["choices"] == ["welib", "anna"]
+            assert row["set"] is False and row["value"] is None and row["source"] is None
+        elif row["name"] == "welib_base_url":
+            assert row["default"] == "https://welib.gl" and row["group"] == "下载"
+            assert "choices" not in row
+            assert row["set"] is False and row["value"] is None and row["source"] is None
         else:
             assert "default" not in row
-    assert run(config, monkeypatch, capsys, "show")[1].count("未设（默认 codex）") == 2
+    show_text = run(config, monkeypatch, capsys, "show")[1]
+    assert show_text.count("未设（默认 codex）") == 2
+    assert "未设（默认 welib）" in show_text
+    assert "未设（默认 https://welib.gl）" in show_text
     run(config, monkeypatch, capsys, "set", "writer_harness", "agy")
     assert run(config, monkeypatch, capsys, "show")[1].count("未设（默认 codex）") == 1
+
+
+def test_book_source_and_welib_base_url_defaults_and_choices(config, monkeypatch, capsys):
+    assert run(config, monkeypatch, capsys, "get", "book_source") == (0, "welib\n", "")
+    assert run(config, monkeypatch, capsys, "get", "welib_base_url") == (0, "https://welib.gl\n", "")
+    assert run(config, monkeypatch, capsys, "set", "book_source", "anna")[0] == 0
+    assert run(config, monkeypatch, capsys, "get", "book_source") == (0, "anna\n", "")
+    assert run(config, monkeypatch, capsys, "set", "book_source", "other")[0] == 2
+    assert run(config, monkeypatch, capsys, "set", "welib_base_url", "https://welib.st")[0] == 0
+    assert run(config, monkeypatch, capsys, "get", "welib_base_url") == (0, "https://welib.st\n", "")
+    monkeypatch.setenv("QUASI_BOOK_SOURCE", "welib")
+    assert run(config, monkeypatch, capsys, "get", "book_source") == (0, "welib\n", "")
+    monkeypatch.delenv("QUASI_BOOK_SOURCE")
+    run(config, monkeypatch, capsys, "unset", "book_source")
+    assert run(config, monkeypatch, capsys, "get", "book_source") == (0, "welib\n", "")

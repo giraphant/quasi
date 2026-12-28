@@ -35,9 +35,11 @@ scripts/quasi config unset translate_model
 
 | 键 | 用途 |
 |---|---|
-| `cookiecloud_server`、`cookiecloud_uuid`、`cookiecloud_password` | CookieCloud 服务器地址、扩展里设的 user KEY 和端到端密码，用来取浏览器 cookie 走 EZProxy 下载 |
+| `cookiecloud_server`、`cookiecloud_uuid`、`cookiecloud_password` | CookieCloud 服务器地址、扩展里设的 user KEY 和端到端密码，用来同步浏览器 cookie（用于学校 EZProxy 论文下载与 WeLib 图书检索/会员快下） |
 | `cookiecloud_ezproxy_domain`、`cookiecloud_ezproxy_base_url` | 学校 EZProxy 登录后的 cookie 域名（如 `.idm.oclc.org`）和 EZProxy 地址 |
-| `anna_donator_key` | Anna's Archive 捐助者 key，用快速下载接口 |
+| `book_source` | 图书检索与下载来源：`welib` 或 `anna`，默认 `welib` |
+| `welib_base_url` | WeLib 地址，默认 `https://welib.gl`（需在 Chrome 登录并把该域名加入 CookieCloud 同步列表） |
+| `anna_donator_key` | Anna's Archive 捐助者 key（仅在 `book_source=anna` 时使用） |
 | `translate_backend` | 翻译后端：`immersive`、`pdf2zh` 或 `cli` |
 | `immersive_auth_key` | Immersive Translate Zotero 接口的 key（`immersive` 后端） |
 | `translate_base_url`、`translate_api_key`、`translate_model` | OpenAI 兼容端点的地址、key 和模型（`pdf2zh` 后端；只填根地址会自动补 `/v1`） |

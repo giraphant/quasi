@@ -12,7 +12,7 @@ quasi download book candidates --title 书名 --author 作者姓 --year 出版�
 
 按返回结果处理：
 
-- **`status:"failed"`**：说明来源本身没连上，不是"没找到"。停下来告诉用户来源暂时不可用，稍后再试，并附上原始错误。
+- **`status:"failed"`**：说明来源本身没连上或需要人工验证，不是"没找到"。停下来把原始错误和提示告诉用户（如果是 WeLib 需要登录、过人机验证或同步 CookieCloud，请用户在 Chrome 打开 WeLib 完成后再试，不要尝试绕过验证）。
 - **`status:"ok"` 但 `count:0`**：这一条检索词确实没有结果。换写法再试：去掉副标题、换一种作者写法、用 ISBN 作 `--query`。不要编造书目信息。
 - **有候选**：根据书名、作者、年份、出版社、语言、格式和大小，挑出最像要找的那个版本，优先 EPUB。
 
@@ -22,7 +22,7 @@ quasi download book candidates --title 书名 --author 作者姓 --year 出版�
 quasi download book fetch --md5 MD5 --slug SLUG --format epub --json
 ```
 
-MD5 必须是 32 位十六进制。fetch 会把文件存到临时目录，并返回路径和初步检查结果（含 `inspect.year_signals`）。
+MD5 必须是 32 位十六进制。fetch 会把文件存到临时目录，并返回路径和初步检查结果（含 `inspect.year_signals`）。如果返回 `status:"failed"`（例如额度耗尽、登录态过期或触发人机验证），停下来把错误和提示转告用户，不要循环重试。
 
 如果拿到的是 MOBI、AZW3、DjVu 等格式，可以用本机现有的工具（比如 `ebook-convert`），在同一个临时目录里转成 EPUB 或 PDF。转换本身不能证明任何事，转完要读一读，确认内容完整。
 

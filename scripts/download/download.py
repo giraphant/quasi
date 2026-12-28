@@ -2,7 +2,7 @@
 """Unified academic file download — acquisition CLI for agents.
 
 Agent-facing public flow:
-    book candidates  -> candidate metadata from Anna's Archive file search
+    book candidates  -> candidate metadata from WeLib (default) or Anna's Archive
     book fetch       -> download by MD5 to temp + automatic diagnostics
     paper fetch      -> DOI/URL cascade to temp + automatic diagnostics
     paper diagnose   -> one read-only direct or EZProxy access observation
@@ -58,7 +58,28 @@ from aa import (  # noqa: E402
     parse_aa_slow_partner_urls,
     search_aa,
 )
+from welib import (  # noqa: E402
+    WeLibCaptchaRequired,
+    WeLibQuotaExhausted,
+    WeLibSessionExpired,
+    fetch_welib_detail_fast_paths,
+    get_welib_base_url,
+    get_welib_md5_summary,
+    load_welib_config,
+    resolve_welib_fast_download_url,
+    search_welib,
+    welib_error_hint,
+)
 from scripts.core import print_json, project_root, resolve_project_path  # noqa: E402
+
+DEFAULT_BOOK_SOURCE = "welib"
+_VALID_BOOK_SOURCES = frozenset({"welib", "anna"})
+
+
+def get_book_source() -> str:
+    """Resolve active book source from QUASI_BOOK_SOURCE (default: welib)."""
+    raw = os.environ.get("QUASI_BOOK_SOURCE", "").strip().lower()
+    return raw or DEFAULT_BOOK_SOURCE
 
 # --- Config ---
 
@@ -2145,6 +2166,179 @@ def download_from_aa(md5, output_dir="sources", filename=None, fmt="pdf",
 
 
 # ============================================================
+# WeLib — MD5 → file (member fast download via CookieCloud + LibGen fallback)
+# ============================================================
+
+def _make_welib_error(code: str, base_url: str | None = None) -> Exception:
+    hint = welib_error_hint(code, base_url) or code
+    if code == "welib_quota_exhausted":
+        return WeLibQuotaExhausted(hint, code=code)
+    if code in {"welib_captcha_required", "welib_cloudflare_challenge"}:
+        return WeLibCaptchaRequired(hint, code=code)
+    return WeLibSessionExpired(hint, code=code)
+
+
+def download_from_welib(md5, output_dir="sources", filename=None, fmt="pdf",
+                        verify_author=None, verify_title=None):
+    """Download a file from WeLib by MD5. Returns file path or None.
+
+    Flow: WeLib member summary → WeLib Fast Download (0/0, then detail links) → LibGen.
+    Never attempts to bypass Cloudflare or `/verify_captcha`; when WeLib hits a
+    gate, quota limit, or expired session, skips further WeLib hits, tries the
+    independent LibGen fallback, and raises the typed WeLib error only if LibGen
+    also fails.
+    """
+    title_slug = filename or md5
+    os.makedirs(output_dir, exist_ok=True)
+    dest = os.path.join(output_dir, f"{title_slug}.{fmt}")
+
+    if os.path.exists(dest) and os.path.getsize(dest) > 1000:
+        if _is_valid_book_file(dest, fmt):
+            print(f"  File already exists: {dest}", file=sys.stderr)
+            return dest
+        print(f"  Removing invalid existing temp file: {dest}", file=sys.stderr)
+        os.remove(dest)
+
+    def _welib_verify(path):
+        if not verify_author and not verify_title:
+            return True
+        if verify_pdf_content(path, verify_author, verify_title):
+            return True
+        print("  WeLib verify: content mismatch, wrong file from WeLib", file=sys.stderr)
+        if os.path.exists(path):
+            os.remove(path)
+        return False
+
+    print(f"  MD5: {md5}", file=sys.stderr)
+
+    config, cfg_error = load_welib_config(refresh=False, verbose=True)
+    base_url = config["base_url"] if config else (get_welib_base_url() or None)
+    welib_error: Exception | None = None
+    refreshed_once = False
+
+    if not config:
+        welib_error = _make_welib_error(cfg_error or "welib_cookies_missing", base_url)
+        print(f"  WeLib unavailable ({cfg_error}); trying LibGen fallback...", file=sys.stderr)
+    else:
+        print(f"  WeLib: {base_url}", file=sys.stderr)
+        # --- Stage 1: Check member status & remaining quota ---
+        summary, gate = get_welib_md5_summary(base_url, md5, config)
+        if (
+            gate in {"welib_captcha_required", "welib_session_expired"}
+            or (summary is not None and not summary.get("is_member"))
+        ):
+            refreshed, _refresh_err = load_welib_config(refresh=True, verbose=False)
+            refreshed_once = True
+            if refreshed:
+                print("  WeLib: refreshed cookies via CookieCloud, re-checking status...", file=sys.stderr)
+                config = refreshed
+                base_url = config["base_url"]
+                summary, gate = get_welib_md5_summary(base_url, md5, config)
+
+        if gate:
+            welib_error = _make_welib_error(gate, base_url)
+            print(f"  WeLib gated ({gate}); trying LibGen fallback...", file=sys.stderr)
+        elif summary is not None:
+            is_member = bool(summary.get("is_member"))
+            left = summary.get("downloads_left")
+            still_active = bool(summary.get("download_still_active"))
+            if not is_member:
+                welib_error = _make_welib_error("welib_session_expired", base_url)
+                print("  WeLib session is not an active member; trying LibGen fallback...", file=sys.stderr)
+            else:
+                print(
+                    f"  WeLib quota: {left} fast downloads left (active={int(still_active)})",
+                    file=sys.stderr,
+                )
+                if left == 0 and not still_active:
+                    welib_error = _make_welib_error("welib_quota_exhausted", base_url)
+                    print("  WeLib quota exhausted; skipping fast download", file=sys.stderr)
+
+    # --- Stage 2: WeLib Fast Download ---
+    def _try_fast_path(fast_path: str) -> str:
+        nonlocal config, base_url, welib_error, refreshed_once
+        dl_url, err = resolve_welib_fast_download_url(base_url, fast_path, md5, config)
+        if err in {"welib_captcha_required", "welib_session_expired"} and not refreshed_once:
+            refreshed, _refresh_err = load_welib_config(refresh=True, verbose=False)
+            refreshed_once = True
+            if refreshed:
+                print("  WeLib: refreshed cookies via CookieCloud, retrying fast download...", file=sys.stderr)
+                config = refreshed
+                base_url = config["base_url"]
+                dl_url, err = resolve_welib_fast_download_url(base_url, fast_path, md5, config)
+        if err:
+            welib_error = _make_welib_error(err, base_url)
+            return "stop"
+        if not dl_url:
+            return "next"
+        print(f"  Downloading to: {dest}", file=sys.stderr)
+        headers = {**HEADERS_BROWSER, "Referer": f"{base_url}{fast_path}"}
+        if _stream_download(
+            dl_url,
+            dest,
+            headers=headers,
+            requester=aa_request,
+            allow_html=fmt in _BOOK_HTML_FORMATS,
+        ):
+            if _is_valid_book_file(dest, fmt):
+                size_mb = os.path.getsize(dest) / (1024 * 1024)
+                print(f"  Done! {size_mb:.1f} MB -> {dest}", file=sys.stderr)
+                if _welib_verify(dest):
+                    return "ok"
+                print("  WeLib content mismatch — file deleted", file=sys.stderr)
+                return "mismatch"
+            print("  WeLib payload does not match candidate format", file=sys.stderr)
+        if os.path.exists(dest):
+            os.remove(dest)
+        return "next"
+
+    if config and welib_error is None:
+        primary_path = f"/fast_download/{md5}/0/0"
+        outcome = _try_fast_path(primary_path)
+        if outcome == "ok":
+            return dest
+        if outcome == "mismatch":
+            return None
+        if outcome == "next" and welib_error is None:
+            alt_paths, det_gate = fetch_welib_detail_fast_paths(base_url, md5, config)
+            if det_gate in {"welib_captcha_required", "welib_session_expired"} and not refreshed_once:
+                refreshed, _refresh_err = load_welib_config(refresh=True, verbose=False)
+                refreshed_once = True
+                if refreshed:
+                    print("  WeLib: refreshed cookies via CookieCloud, retrying detail page...", file=sys.stderr)
+                    config = refreshed
+                    base_url = config["base_url"]
+                    alt_paths, det_gate = fetch_welib_detail_fast_paths(base_url, md5, config)
+            if det_gate:
+                welib_error = _make_welib_error(det_gate, base_url)
+            else:
+                for alt_path in alt_paths:
+                    if alt_path == primary_path:
+                        continue
+                    print(f"  Trying alternate WeLib fast link {alt_path}...", file=sys.stderr)
+                    alt_outcome = _try_fast_path(alt_path)
+                    if alt_outcome == "ok":
+                        return dest
+                    if alt_outcome == "mismatch":
+                        return None
+                    if alt_outcome == "stop":
+                        break
+
+    # --- Stage 3: LibGen ads page -> keyed GET fallback ---
+    print("  WeLib did not deliver file, trying LibGen...", file=sys.stderr)
+    if _try_libgen_download(md5, dest, fmt):
+        if _welib_verify(dest):
+            return dest
+        return None
+
+    if welib_error is not None:
+        raise welib_error
+
+    print(f"  All sources failed for MD5 {md5}", file=sys.stderr)
+    return None
+
+
+# ============================================================
 # OA / Wayback — DOI → file
 # ============================================================
 
@@ -3116,11 +3310,17 @@ def _handle_errors(fn, *args, **kwargs):
     """Run fn, translate domain exceptions to exit codes consistently."""
     try:
         return fn(*args, **kwargs)
-    except AAQuotaExhausted as e:
-        print(f"\n*** AA QUOTA EXHAUSTED ***", file=sys.stderr)
+    except (AAQuotaExhausted, WeLibQuotaExhausted) as e:
+        label = "WELIB" if isinstance(e, WeLibQuotaExhausted) else "AA"
+        print(f"\n*** {label} QUOTA EXHAUSTED ***", file=sys.stderr)
         print(f"  {e}", file=sys.stderr)
         print(f"  Stop all book downloads and wait for quota reset.", file=sys.stderr)
         sys.exit(2)
+    except (WeLibCaptchaRequired, WeLibSessionExpired) as e:
+        label = "WELIB CAPTCHA REQUIRED" if isinstance(e, WeLibCaptchaRequired) else "WELIB SESSION EXPIRED"
+        print(f"\n*** {label} ***", file=sys.stderr)
+        print(f"  {e}", file=sys.stderr)
+        sys.exit(3)
     except EZProxyCookieExpired as e:
         print(f"\n*** EZPROXY COOKIE EXPIRED ***", file=sys.stderr)
         print(f"  {e}", file=sys.stderr)
@@ -3214,17 +3414,40 @@ def _cmd_book_candidates(args) -> int:
     formats = args.format or ["epub", "pdf"]
     if isinstance(formats, str):
         formats = [formats]
-    result = search_aa(query, fmt=formats, lang=args.lang, limit=args.limit)
+
+    book_source = get_book_source()
+    if book_source not in _VALID_BOOK_SOURCES:
+        print_json({
+            "status": "failed",
+            "kind": "book",
+            "query": query,
+            "source": book_source,
+            "count": 0,
+            "candidates": [],
+            "error": "invalid_book_source",
+            "hint": "book_source 只能是 welib 或 anna。",
+        })
+        return 2
+
+    if book_source == "anna":
+        result = search_aa(query, fmt=formats, lang=args.lang, limit=args.limit)
+        default_source = "anna_archive"
+    else:
+        result = search_welib(query, fmt=formats, lang=args.lang, limit=args.limit)
+        default_source = "welib"
+
     payload = {
         "status": "ok" if result.get("success") else "failed",
         "kind": "book",
         "query": query,
-        "source": result.get("source", "anna_archive"),
+        "source": result.get("source", default_source),
         "count": result.get("count", 0),
         "candidates": result.get("results", []),
     }
     if result.get("error"):
         payload["error"] = result["error"]
+    if result.get("hint"):
+        payload["hint"] = result["hint"]
     print_json(payload)
     return 0 if result.get("success") else 1
 
@@ -3237,20 +3460,71 @@ def _cmd_book_fetch(args) -> int:
         print("book fetch: need --slug", file=sys.stderr)
         return 2
 
+    book_source = get_book_source()
+    if book_source not in _VALID_BOOK_SOURCES:
+        print_json({
+            "status": "failed",
+            "kind": "book",
+            "md5": args.md5,
+            "source": book_source,
+            "error": "invalid_book_source",
+            "hint": "book_source 只能是 welib 或 anna。",
+        })
+        return 2
+
     temp_dir = resolve_project_path(args.temp_dir or _default_temp_dir())
     filename = _download_filename(args.slug, args.md5)
-    path = _handle_errors(
-        download_from_aa,
-        md5=args.md5,
-        output_dir=str(temp_dir),
-        filename=filename,
-        fmt=args.format,
-    )
+
+    if book_source == "anna":
+        path = _handle_errors(
+            download_from_aa,
+            md5=args.md5,
+            output_dir=str(temp_dir),
+            filename=filename,
+            fmt=args.format,
+        )
+        source_label = "anna_archive"
+    else:
+        source_label = "welib"
+        try:
+            path = download_from_welib(
+                md5=args.md5,
+                output_dir=str(temp_dir),
+                filename=filename,
+                fmt=args.format,
+            )
+        except WeLibQuotaExhausted as exc:
+            print("\n*** WELIB QUOTA EXHAUSTED ***", file=sys.stderr)
+            print(f"  {exc}", file=sys.stderr)
+            print_json({
+                "status": "failed",
+                "kind": "book",
+                "md5": args.md5,
+                "source": source_label,
+                "error": exc.code,
+                "hint": str(exc),
+            })
+            return 2
+        except (WeLibCaptchaRequired, WeLibSessionExpired) as exc:
+            label = "WELIB CAPTCHA REQUIRED" if isinstance(exc, WeLibCaptchaRequired) else "WELIB SESSION EXPIRED"
+            print(f"\n*** {label} ***", file=sys.stderr)
+            print(f"  {exc}", file=sys.stderr)
+            print_json({
+                "status": "failed",
+                "kind": "book",
+                "md5": args.md5,
+                "source": source_label,
+                "error": exc.code,
+                "hint": str(exc),
+            })
+            return 3
+
     if not path:
         print_json({
             "status": "download_failed",
             "kind": "book",
             "md5": args.md5,
+            "source": source_label,
             "reason": "all_sources_failed",
         })
         return 1
@@ -3261,7 +3535,7 @@ def _cmd_book_fetch(args) -> int:
         "kind": "book",
         "md5": args.md5,
         "temp_path": str(path_obj),
-        "source": "anna_archive",
+        "source": source_label,
         "inspect": _inspect_downloaded_file(path_obj),
     })
     return 0
@@ -3609,7 +3883,7 @@ def _build_parser() -> argparse.ArgumentParser:
     book_sub = p_book.add_subparsers(dest="book_cmd", required=True)
 
     p_bc = book_sub.add_parser("candidates", help="Find downloadable book candidates")
-    p_bc.add_argument("--query", help="Raw AA query")
+    p_bc.add_argument("--query", help="Raw book search query")
     p_bc.add_argument("--title", help="Expected title")
     p_bc.add_argument("--author", help="Expected author")
     p_bc.add_argument("--year", type=int, help="Optional year hint")
@@ -3626,7 +3900,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_bc.set_defaults(func=_cmd_book_candidates)
 
     p_bf = book_sub.add_parser("fetch", help="Download one book candidate to temp and diagnose")
-    p_bf.add_argument("--md5", required=True, help="Anna's Archive file MD5")
+    p_bf.add_argument("--md5", required=True, help="Book candidate file MD5")
     p_bf.add_argument("--slug", required=True, help="Target work slug for temp filename")
     p_bf.add_argument(
         "--format",

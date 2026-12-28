@@ -1430,6 +1430,7 @@ def test_book_file_validator_requires_real_pdf_or_epub_structure(tmp_path):
 
 def test_book_candidates_exposes_aa_failure_code(monkeypatch, capsys):
     mod = _load_module(DOWNLOAD, "download_aa_failure_under_test")
+    monkeypatch.setenv("QUASI_BOOK_SOURCE", "anna")
     monkeypatch.setattr(
         mod,
         "search_aa",
@@ -1463,18 +1464,19 @@ def test_book_candidates_exposes_aa_failure_code(monkeypatch, capsys):
 
 def test_book_candidates_defaults_to_one_epub_pdf_search(monkeypatch, capsys):
     mod = _load_module(DOWNLOAD, "download_default_formats_under_test")
+    monkeypatch.delenv("QUASI_BOOK_SOURCE", raising=False)
     calls = []
 
     def fake_search(query, *, fmt, lang, limit):
         calls.append({"query": query, "fmt": fmt, "lang": lang, "limit": limit})
         return {
             "success": True,
-            "source": "anna_archive",
+            "source": "welib",
             "count": 0,
             "results": [],
         }
 
-    monkeypatch.setattr(mod, "search_aa", fake_search)
+    monkeypatch.setattr(mod, "search_welib", fake_search)
     args = SimpleNamespace(
         query=None,
         title="Example",
