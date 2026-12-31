@@ -3174,7 +3174,8 @@ def download_paper(doi=None, url=None, urls=None, output_dir="sources",
     # --- Phase 2: Kagi discovery recovery ---
     # When Phase 1 exhausted all sources, search Kagi by title to discover
     # alternative DOIs and publisher URLs, then retry the cascade with them.
-    recovery_title = verify_title or filename
+    # A caller-chosen output slug may be unrelated to the paper's title.
+    recovery_title = (verify_title or "").strip()
     if recovery_title:
         print(f"  Phase 1 exhausted. Trying Kagi discovery...", file=sys.stderr)
         kagi_dois, kagi_urls = _kagi_discover_paper(recovery_title, verify_author)

@@ -3900,6 +3900,32 @@ def test_download_paper_derives_jstor_stable_hint_from_jstor_doi(
     ]
 
 
+@pytest.mark.parametrize(
+    ("title", "author"),
+    [(None, None), ("", None), ("  ", None), (None, "Randolph Clarke")],
+)
+def test_download_paper_skips_kagi_without_a_title(
+    monkeypatch, tmp_path, title, author
+):
+    mod = _load_module(DOWNLOAD, "download_kagi_no_title_under_test")
+    _stub_paper_network(mod, monkeypatch)
+    monkeypatch.setattr(mod.time, "sleep", lambda _seconds: None)
+
+    def unexpected_discovery(*args, **kwargs):
+        pytest.fail("Kagi recovery requires an explicit paper title")
+
+    monkeypatch.setattr(mod, "_kagi_discover_paper", unexpected_discovery)
+    result = mod.download_paper(
+        url="https://example.org/article",
+        output_dir=str(tmp_path),
+        filename="clarke-1996",
+        verify_author=author,
+        verify_title=title,
+    )
+
+    assert result is None
+
+
 def test_download_paper_routes_kagi_discovered_urls_through_ezproxy(
     monkeypatch, tmp_path
 ):
